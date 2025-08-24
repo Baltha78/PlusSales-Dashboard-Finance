@@ -1,0 +1,844 @@
+import React, { useMemo, useRef, useState } from "react";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Badge } from "@/components/ui/badge";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Download, Search, Settings2, RefreshCcw, ListFilter, Bug, ChevronUp, ChevronDown } from "lucide-react";
+import * as XLSX from "xlsx";
+import {
+  ResponsiveContainer,
+  LineChart,
+  Line,
+  CartesianGrid,
+  XAxis,
+  YAxis,
+  Tooltip,
+  BarChart,
+  Bar,
+  Legend,
+} from "recharts";
+
+// ————————————————————————————————————————————————————————————
+// Types
+// ————————————————————————————————————————————————————————————
+
+type RawRow = Record<string, any>;
+
+type Tx = {
+  id: string;
+  date: string; // ISO YYYY-MM-DD (or empty if unparsable)
+  description: string;
+  amount: number; // positive by default
+  category: string;
+  source?: string; // filename
+  notes?: string;
+};
+
+type RevenueRow = {
+  month: string; // MM/YYYY
+  afterFees: number;
+  rebuilder?: number;
+  abtest?: number;
+  customers?: number;
+  mom?: number;
+};
+
+type KPIRow = { month: string; margin: number; treasury: number };
+
+type ExpensesByCat = {
+  months: string[]; // ["05/2025", ...]
+  categories: string[]; // ["Fixed costs", ...]
+  grid: Record<string, Record<string, number>>; // category -> month -> value
+};
+
+type WorkbookData = {
+  revenue?: RevenueRow[];
+  expensesByCategory?: ExpensesByCat;
+  kpis?: KPIRow[];
+  raw?: Tx[];
+  fileName?: string;
+};
+
+// ————————————————————————————————————————————————————————————
+// Helpers (robust FR/EN parsing + colors)
+// ————————————————————————————————————————————————————————————
+
+const DEFAULT_CATEGORIES = [
+  "Abonnements",
+  "Marketing",
+  "Shopify",
+  "Outils Dev",
+  "Frais Bancaires",
+  "Restauration",
+  "Déplacements",
+  "Autres",
+];
+
+// Stable palette and category mapping for charts
+const PALETTE = [
+  "#3B82F6", // blue
+  "#22C55E", // green
+  "#F59E0B", // amber
+  "#EF4444", // red
+  "#8B5CF6", // violet
+  "#06B6D4", // cyan
+  "#64748B", // slate
+  "#84CC16", // lime
+  "#EC4899", // pink
+  "#14B8A6", // teal
+  "#A855F7", // purple
+  "#F97316", // orange
+];
+const CATEGORY_COLOR: Record<string, string> = {
+  "Fixed costs": "#64748B",
+  "SaaS Subscriptions": "#3B82F6",
+  "Dev/Infra": "#8B5CF6",
+  "Others": "#A3A3A3",
+  "Variable costs": "#F59E0B",
+  "API": "#22C55E",
+  "Marketing costs": "#EF4444",
+  "Shopify": "#06B6D4",
+  "Expenses": "#111827",
+};
+function categoryColor(key: string, i: number) {
+  return CATEGORY_COLOR[key] || PALETTE[i % PALETTE.length];
+}
+
+// ——— Hierarchy rules to avoid double-counting in category charts
+const PARENT_CHILDREN: Record<string, string[]> = {
+  "Fixed costs": ["SaaS Subscriptions", "Dev/Infra", "Others"],
+  "Variable costs": ["API", "Marketing costs", "Shopify"],
+};
+const ALWAYS_EXCLUDE = new Set(["Expenses", "Total", "Totals", "Year total"]);
+function norm(s: string) { return s.trim().toLowerCase(); }
+function computeLeafCategories(exp: ExpensesByCat): string[] {
+  const all = exp.categories;
+  const lowers = new Set(all.map(norm));
+  const excludeNorm = new Set(Array.from(ALWAYS_EXCLUDE).map(norm));
+  const out: string[] = [];
+  for (const c of all) {
+    const lc = norm(c);
+    if (excludeNorm.has(lc)) continue; // never chart overall totals
+    let isParent = false;
+    for (const [parent, children] of Object.entries(PARENT_CHILDREN)) {
+      if (lc === norm(parent) && children.some((ch) => lowers.has(norm(ch)))) { isParent = true; break; }
+    }
+    if (!isParent) out.push(c);
+  }
+  return out;
+}
+
+function parseEuroSmart(input: any): number {
+  // Accept numbers or strings like "833,09 €", "25 548", "25,548", "1.234,56", "1,234.56"
+  if (input === null || input === undefined) return 0;
+  if (typeof input === "number" && isFinite(input)) return input;
+  let s = String(input).trim();
+  if (!s) return 0;
+
+  // Remove currency and spaces (including NBSP)
+  s = s.replace(/[€\u00A0\s]/g, "");
+
+  const lastComma = s.lastIndexOf(",");
+  const lastDot = s.lastIndexOf(".");
+
+  // Case: both comma and dot -> last punctuation is decimal sep
+  if (lastComma !== -1 && lastDot !== -1) {
+    const last = Math.max(lastComma, lastDot);
+    let out = "";
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if ((ch === "," || ch === ".") && i !== last) continue; // thousands sep
+      out += ch === "," ? "." : ch; // standardize decimal to dot
+    }
+    const n = parseFloat(out);
+    return isNaN(n) ? 0 : n;
+  }
+
+  // Only comma present
+  if (lastComma !== -1) {
+    if (/\,\d{1,2}$/.test(s)) return parseFloat(s.replace(/,/g, ".")) || 0; // decimal comma
+    return parseFloat(s.replace(/,/g, "")) || 0; // thousands comma
+  }
+
+  // Only dot present
+  if (lastDot !== -1) {
+    if (/\.\d{1,2}$/.test(s)) return parseFloat(s) || 0; // decimal dot
+    return parseFloat(s.replace(/\./g, "")) || 0; // thousands dot
+  }
+
+  // No punctuation
+  return parseFloat(s) || 0;
+}
+
+function parsePercent(input: any): number | undefined {
+  if (input == null || input === "") return undefined;
+  const s = String(input).replace(/[\s%]/g, "").replace(",", ".");
+  const n = parseFloat(s);
+  return isNaN(n) ? undefined : n / 100;
+}
+
+function toISODate(input: string): string {
+  if (!input) return "";
+  const s = input.trim();
+  const guess = new Date(s);
+  if (!isNaN(guess.getTime())) return guess.toISOString().slice(0, 10);
+  const m = s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})$/);
+  if (m) {
+    const [_, d, mo, y] = m;
+    const yyyy = y.length === 2 ? `20${y}` : y;
+    const dt = new Date(parseInt(yyyy), parseInt(mo) - 1, parseInt(d));
+    if (!isNaN(dt.getTime())) return dt.toISOString().slice(0, 10);
+  }
+  return "";
+}
+
+function fmtEuro(v: number) {
+  if (!isFinite(v)) return "—";
+  return new Intl.NumberFormat("fr-FR", { style: "currency", currency: "EUR" }).format(v);
+}
+
+function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+function buildCSV(rows: Tx[]): string {
+  const header = ["date", "description", "amount", "category", "source"];
+  const csv = [header.join(",")]
+    .concat(
+      rows.map((r) =>
+        [r.date, `"${(r.description || "").replace(/"/g, '""')}"`, r.amount, r.category, r.source || ""].join(",")
+      )
+    )
+    .join("\n");
+  return csv;
+}
+
+// ————————————————————————————————————————————————————————————
+// Workbook parsing (4 sheets autodetect)
+// ————————————————————————————————————————————————————————————
+
+function readWorkbook(file: File): Promise<WorkbookData> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const data = new Uint8Array(e.target?.result as ArrayBuffer);
+        const wb = XLSX.read(data, { type: "array", cellDates: true });
+
+        const result: WorkbookData = { fileName: file.name };
+
+        wb.SheetNames.forEach((name) => {
+          const ws = wb.Sheets[name];
+          const json = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: "" }) as any[][];
+          if (!json.length) return;
+
+          const firstRowLower = json[0].map((x) => String(x).toLowerCase());
+
+          // ——— Revenus (image 1)
+          if (
+            firstRowLower.some((c) => c.includes("monthly revenues")) ||
+            (firstRowLower.includes("date") && firstRowLower.includes("customers"))
+          ) {
+            const rows: RevenueRow[] = [];
+            for (let i = 1; i < json.length; i++) {
+              const row = json[i];
+              if (!row || row.length === 0) continue;
+              const label = String(row[0] || "").toLowerCase();
+              if (!row[0] || label.includes("year total")) break;
+              const month = String(row[0]);
+              rows.push({
+                month,
+                afterFees: parseEuroSmart(row[1]),
+                rebuilder: parseEuroSmart(row[2]),
+                abtest: parseEuroSmart(row[3]),
+                customers:
+                  row[4] !== undefined && row[4] !== ""
+                    ? parseFloat(String(row[4]).replace(/\s/g, ""))
+                    : undefined,
+                mom: parsePercent(row[5]),
+              });
+            }
+            if (rows.length) result.revenue = rows.filter((r) => r.month);
+            return;
+          }
+
+          // ——— Dépenses par catégorie (image 2)
+          const headerLooksLikeMonths = json[0]?.slice(1, 12).some((c: any) => /\d{2}\/\d{4}/.test(String(c)));
+          const containsCategoriesLabel = String(json[0]?.[0] || "").toLowerCase().includes("categor");
+          if (headerLooksLikeMonths && containsCategoriesLabel) {
+            const months: string[] = [];
+            for (let j = 1; j < json[0].length; j++) {
+              const v = String(json[0][j] || "");
+              if (/\d{2}\/\d{4}/.test(v)) months.push(v);
+            }
+            const cats: string[] = [];
+            const grid: Record<string, Record<string, number>> = {};
+            for (let i = 1; i < json.length; i++) {
+              const row = json[i];
+              if (!row || !row.length) continue;
+              const cat = String(row[0] || "");
+              if (!cat) continue;
+              cats.push(cat);
+              grid[cat] = {};
+              months.forEach((m, idx) => (grid[cat][m] = parseEuroSmart(row[idx + 1])));
+            }
+            result.expensesByCategory = { months, categories: cats, grid };
+            return;
+          }
+
+          // ——— KPI (image 3)
+          if (
+            firstRowLower.includes("date") &&
+            firstRowLower.some((c) => c.includes("margin")) &&
+            firstRowLower.some((c) => c.includes("treas"))
+          ) {
+            const rows: KPIRow[] = [];
+            for (let i = 1; i < json.length; i++) {
+              const row = json[i];
+              if (!row || !row.length) continue;
+              const month = String(row[0] || "");
+              if (!month) continue;
+              rows.push({ month, margin: parseEuroSmart(row[1]), treasury: parseEuroSmart(row[2]) });
+            }
+            if (rows.length) result.kpis = rows;
+            return;
+          }
+
+          // ——— Dépenses brutes (image 4)
+          if (
+            firstRowLower.includes("date") ||
+            firstRowLower.some((c) => c.includes("objet") || c.includes("description") || c.includes("montant") || c === "amount")
+          ) {
+            const headers = (json[0] as string[]).map((h) => String(h).toLowerCase().trim());
+            const idxDate = headers.findIndex((h) => h.includes("date"));
+            const idxDesc = headers.findIndex((h) => h.includes("objet") || h.includes("description") || h.includes("libell"));
+            const idxAmt = headers.findIndex((h) => h.includes("montant") || h === "amount" || h.includes("debit") || h.includes("crédit") || h.includes("credit"));
+            const idxCat = headers.findIndex((h) => h.includes("categor") || h.includes("notes")); // use notes if no explicit category
+
+            if (idxDate !== -1 && idxDesc !== -1 && idxAmt !== -1) {
+              const rows: Tx[] = [];
+              for (let i = 1; i < json.length; i++) {
+                const row = json[i];
+                if (!row || row.length === 0) continue;
+
+                const rawDate = String(row[idxDate] ?? "").trim();
+                const rawDesc = String(row[idxDesc] ?? "").trim();
+                const rawAmt = row[idxAmt];
+
+                // Skip truly empty lines (no date, no desc, no amount)
+                const amount = parseEuroSmart(rawAmt);
+                const isCompletelyEmpty = (!rawDate || rawDate === "-") && (!rawDesc || rawDesc === "-") && (rawAmt === "" || rawAmt === null || rawAmt === undefined);
+                if (isCompletelyEmpty) continue;
+
+                // Also skip rows with 0 amount AND no desc/date (artifact from empty spreadsheet rows)
+                if ((!rawDate && !rawDesc) && (amount === 0 || !isFinite(amount))) continue;
+
+                const dateStr = toISODate(rawDate);
+                const description = rawDesc;
+
+                const notesVal = idxCat !== -1 ? String(row[idxCat] || "").trim() : "";
+                const notesLower = notesVal.toLowerCase();
+                const category = notesVal && notesLower !== "yes" && notesLower !== "no" ? notesVal : "Autres";
+
+                rows.push({
+                  id: `${i}-${name}`,
+                  date: dateStr,
+                  description,
+                  amount: amount,
+                  category,
+                  source: name,
+                  notes: notesVal,
+                });
+              }
+              if (rows.length) result.raw = rows;
+              return;
+            }
+          }
+        });
+
+        resolve(result);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    reader.onerror = reject;
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+// ————————————————————————————————————————————————————————————
+// Composant principal — Multi-feuilles + vues dédiées
+// ————————————————————————————————————————————————————————————
+
+export default function AccountingDashboard() {
+  const [wb, setWb] = useState<WorkbookData | null>(null);
+  const [search, setSearch] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState<string>("Tous");
+  const [sortBy, setSortBy] = useState<keyof Tx>("date");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  async function handleFiles(files: FileList | null) {
+    if (!files || !files[0]) return;
+    const file = files[0];
+    const parsed = await readWorkbook(file);
+    setWb(parsed);
+  }
+
+  function exportCSV() {
+    if (!wb?.raw) return;
+    const csv = buildCSV(wb.raw);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    downloadBlob(blob, "transactions_nettoyees.csv");
+  }
+
+  function clearAll() {
+    setWb(null);
+    setSearch("");
+    setCategoryFilter("Tous");
+  }
+
+  // Filters/sorts for raw sheet
+  const filteredRaw = useMemo(() => {
+    const rows = wb?.raw || [];
+    const q = search.trim().toLowerCase();
+    return rows.filter((r) => {
+      const byText = !q || `${r.description} ${r.category}`.toLowerCase().includes(q);
+      const byCat = categoryFilter === "Tous" || r.category === categoryFilter;
+      return byText && byCat;
+    });
+  }, [wb, search, categoryFilter]);
+
+  const sortedRaw = useMemo(() => {
+    const arr = [...filteredRaw];
+    arr.sort((a, b) => {
+      const va = a[sortBy];
+      const vb = b[sortBy];
+      let res = 0;
+      if (sortBy === "amount") res = (va as number) - (vb as number);
+      else res = String(va).localeCompare(String(vb));
+      return sortDir === "asc" ? res : -res;
+    });
+    return arr;
+  }, [filteredRaw, sortBy, sortDir]);
+
+  const categories = useMemo(() => {
+    const set = new Set<string>([...DEFAULT_CATEGORIES]);
+    (wb?.raw || []).forEach((r) => set.add(r.category));
+    return ["Tous", ...Array.from(set)];
+  }, [wb]);
+
+  const totals = useMemo(() => {
+    const total = sortedRaw.reduce((s, r) => s + r.amount, 0);
+    return { total, count: sortedRaw.length };
+  }, [sortedRaw]);
+
+  // Leaf categories for the expense chart (no double counting)
+  const expenseLeafCats = useMemo(() => {
+    if (!wb?.expensesByCategory) return [] as string[];
+    return computeLeafCategories(wb.expensesByCategory);
+  }, [wb]);
+
+  function toggleSort(key: keyof Tx) {
+    if (sortBy === key) setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+    else {
+      setSortBy(key);
+      setSortDir("asc");
+    }
+  }
+
+  return (
+    <div className="min-h-screen bg-white text-slate-900 p-6">
+      <div className="mx-auto max-w-7xl space-y-6">
+        {/* Header */}
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h1 className="text-2xl md:text-3xl font-semibold tracking-tight">Compta — Import multi-feuilles (fonctionnel)</h1>
+            <p className="text-sm text-slate-600">Importe ton classeur (4 onglets). L'app détecte Revenus, Dépenses par catégorie, KPI (marge/Tréso), et Dépenses brutes.</p>
+          </div>
+          <div className="flex gap-2">
+            <Button variant="outline" onClick={exportCSV} disabled={!wb?.raw} className="gap-2">
+              <Download className="h-4 w-4" /> Exporter CSV (dépenses brutes)
+            </Button>
+            <Button variant="destructive" onClick={clearAll} className="gap-2">
+              <RefreshCcw className="h-4 w-4" /> Réinitialiser
+            </Button>
+          </div>
+        </div>
+
+        {/* Import */}
+        <Card className="bg-white border border-slate-200">
+          <CardHeader className="flex-row items-center justify-between">
+            <CardTitle className="text-lg">Importer le classeur Excel/CSV</CardTitle>
+            {wb?.fileName && <Badge className="text-xs" variant="secondary">{wb.fileName}</Badge>}
+          </CardHeader>
+          <CardContent>
+            <div className="flex flex-col md:flex-row gap-3 items-center">
+              <Input type="file" accept=".xlsx,.xls,.csv" ref={fileInputRef} onChange={(e) => handleFiles(e.target.files)} />
+              <div className="text-xs text-slate-500">Chaque fichier peut contenir jusqu'à 4 onglets (Revenus, Dépenses par catégorie, KPI, Dépenses brutes).</div>
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* Tabs */}
+        <Tabs defaultValue="revenue" className="w-full">
+          <TabsList className="bg-slate-100">
+            <TabsTrigger value="revenue">Revenus</TabsTrigger>
+            <TabsTrigger value="expenses">Dépenses (catégories)</TabsTrigger>
+            <TabsTrigger value="kpis">KPI (marge & tréso)</TabsTrigger>
+            <TabsTrigger value="raw">Dépenses (brutes)</TabsTrigger>
+          </TabsList>
+
+          {/* Revenue */}
+          <TabsContent value="revenue">
+            <Card className="bg-white border border-slate-200">
+              <CardHeader>
+                <CardTitle>Revenus mensuels</CardTitle>
+              </CardHeader>
+              <CardContent>
+                {wb?.revenue && wb.revenue.length ? (
+                  <div className="space-y-4">
+                    <div className="h-64">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <LineChart data={wb.revenue}>
+                          <CartesianGrid strokeDasharray="3 3" />
+                          <XAxis dataKey="month" />
+                          <YAxis />
+                          <Tooltip formatter={(v: any) => fmtEuro(Number(v))} />
+                          <Legend />
+                          <Line type="monotone" dataKey="afterFees" name="Revenus après frais Shopify" stroke="#3B82F6" />
+                          {wb.revenue.some((r) => r.rebuilder) && (
+                            <Line type="monotone" dataKey="rebuilder" name="ReBuilder" stroke="#22C55E" />
+                          )}
+                          {wb.revenue.some((r) => r.abtest) && (
+                            <Line type="monotone" dataKey="abtest" name="A/B test" stroke="#F59E0B" />
+                          )}
+                        </LineChart>
+                      </ResponsiveContainer>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead className="bg-slate-50">
+                          <tr>
+                            <th className="p-2 text-left">Mois</th>
+                            <th className="p-2 text-right">Après frais</th>
+                            <th className="p-2 text-right">ReBuilder</th>
+                            <th className="p-2 text-right">A/B</th>
+                            <th className="p-2 text-right">Clients</th>
+                            <th className="p-2 text-right">MoM</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {wb.revenue.map((r, i) => (
+                            <tr key={i} className={i % 2 ? "bg-slate-50" : "bg-white"}>
+                              <td className="p-2">{r.month}</td>
+                              <td className="p-2 text-right">{fmtEuro(r.afterFees)}</td>
+                              <td className="p-2 text-right">{r.rebuilder != null ? fmtEuro(r.rebuilder) : "—"}</td>
+                              <td className="p-2 text-right">{r.abtest != null ? fmtEuro(r.abtest) : "—"}</td>
+                              <td className="p-2 text-right">{r.customers ?? "—"}</td>
+                              <td className="p-2 text-right">{r.mom != null ? `${(r.mom * 100).toFixed(2)}%` : "—"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-sm text-slate-500">Aucun onglet de revenus détecté.</div>
+                )}
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          {/* Expenses by category */}
+          <TabsContent value="expenses">
+            <Card className="bg-white border border-slate-200">
+              <CardHeader>
+                <CardTitle>Dépenses par catégorie</CardTitle>
+              </CardHeader>
+              <CardContent>
+                {wb?.expensesByCategory ? (
+                  <div className="space-y-4">
+                    <div className="h-64">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart
+                          data={wb.expensesByCategory.months.map((m) => ({
+                            month: m,
+                            ...Object.fromEntries(
+                              expenseLeafCats.map((c) => [c, wb.expensesByCategory!.grid[c]?.[m] || 0])
+                            ),
+                          }))}
+                        >
+                          <CartesianGrid strokeDasharray="3 3" />
+                          <XAxis dataKey="month" />
+                          <YAxis />
+                          <Tooltip formatter={(v: any) => fmtEuro(Number(v))} />
+                          <Legend />
+                          {expenseLeafCats.slice(0, 12).map((c, i) => (
+                            <Bar key={c} dataKey={c} stackId="a" fill={categoryColor(c, i)} />
+                          ))}
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                    <p className="text-xs text-slate-500">Le graphique exclut automatiquement les catégories cumulées ("Fixed costs", "Variable costs", "Expenses") quand leurs sous-catégories existent, pour éviter le double comptage.</p>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead className="bg-slate-50">
+                          <tr>
+                            <th className="p-2 text-left">Catégorie</th>
+                            {wb.expensesByCategory.months.map((m) => (
+                              <th key={m} className="p-2 text-right">{m}</th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {wb.expensesByCategory.categories.map((c, i) => (
+                            <tr key={c} className={i % 2 ? "bg-slate-50" : "bg-white"}>
+                              <td className="p-2">{c}</td>
+                              {wb.expensesByCategory!.months.map((m) => (
+                                <td key={m} className="p-2 text-right">{fmtEuro(wb.expensesByCategory!.grid[c]?.[m] || 0)}</td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-sm text-slate-500">Aucun onglet de dépenses catégorisées détecté.</div>
+                )}
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          {/* KPIs */}
+          <TabsContent value="kpis">
+            <Card className="bg-white border border-slate-200">
+              <CardHeader>
+                <CardTitle>Marge & Trésorerie</CardTitle>
+              </CardHeader>
+              <CardContent>
+                {wb?.kpis && wb.kpis.length ? (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                      <div className="h-64">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <LineChart data={wb.kpis}>
+                            <CartesianGrid strokeDasharray="3 3" />
+                            <XAxis dataKey="month" />
+                            <YAxis />
+                            <Tooltip formatter={(v: any) => fmtEuro(Number(v))} />
+                            <Legend />
+                            <Line type="monotone" dataKey="margin" name="Marge" stroke="#8B5CF6" />
+                          </LineChart>
+                        </ResponsiveContainer>
+                      </div>
+                      <div className="h-64">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <LineChart data={wb.kpis}>
+                            <CartesianGrid strokeDasharray="3 3" />
+                            <XAxis dataKey="month" />
+                            <YAxis />
+                            <Tooltip formatter={(v: any) => fmtEuro(Number(v))} />
+                            <Legend />
+                            <Line type="monotone" dataKey="treasury" name="Trésorerie" stroke="#06B6D4" />
+                          </LineChart>
+                        </ResponsiveContainer>
+                      </div>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead className="bg-slate-50">
+                          <tr>
+                            <th className="p-2 text-left">Mois</th>
+                            <th className="p-2 text-right">Marge</th>
+                            <th className="p-2 text-right">Trésorerie</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {wb.kpis.map((r, i) => (
+                            <tr key={i} className={i % 2 ? "bg-slate-50" : "bg-white"}>
+                              <td className="p-2">{r.month}</td>
+                              <td className="p-2 text-right">{fmtEuro(r.margin)}</td>
+                              <td className="p-2 text-right">{fmtEuro(r.treasury)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-sm text-slate-500">Aucun onglet KPI détecté.</div>
+                )}
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          {/* RAW */}
+          <TabsContent value="raw">
+            <Card className="bg-white border border-slate-200">
+              <CardHeader className="flex-row items-center justify-between">
+                <CardTitle>Dépenses brutes (liste)</CardTitle>
+                <div className="flex gap-2 items-center">
+                  <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm">Lignes: <b>{sortedRaw.length}</b></div>
+                  <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm">Total: <b>{fmtEuro(sortedRaw.reduce((s, r) => s + r.amount, 0))}</b></div>
+                </div>
+              </CardHeader>
+              <CardContent>
+                <div className="flex flex-col md:flex-row gap-3 items-center mb-3">
+                  <div className="flex items-center gap-2 w-full md:w-auto">
+                    <Search className="h-4 w-4 text-slate-500" />
+                    <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Rechercher" />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <ListFilter className="h-4 w-4 text-slate-500" />
+                    <Select value={categoryFilter} onValueChange={(v) => setCategoryFilter(v)}>
+                      <SelectTrigger className="w-[200px]">
+                        <SelectValue placeholder="Filtrer par catégorie" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {categories.map((c) => (
+                          <SelectItem key={c} value={c}>
+                            {c}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+                <div className="overflow-x-auto max-h-[70vh] overflow-y-auto rounded-md border border-slate-200">
+                  <table className="w-full text-sm">
+                    <thead className="bg-slate-50 sticky top-0 z-10">
+                      <tr className="border-b border-slate-200">
+                        {([
+                          { key: "date", label: "Date" },
+                          { key: "description", label: "Description" },
+                          { key: "category", label: "Catégorie" },
+                          { key: "amount", label: "Montant", align: "right" as const },
+                        ] as const).map((c) => (
+                          <th key={c.key} className={`p-2 text-left font-medium text-slate-600 ${c.align === "right" ? "text-right" : ""}`}>
+                            <button onClick={() => toggleSort(c.key as keyof Tx)} className="inline-flex items-center gap-1 hover:underline" title="Trier">
+                              {c.label}
+                              {sortBy === c.key ? (sortDir === "asc" ? <ChevronUp className="h-3 w-3"/> : <ChevronDown className="h-3 w-3"/>) : null}
+                            </button>
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sortedRaw.map((r, idx) => (
+                        <tr key={r.id} className={idx % 2 === 0 ? "bg-white" : "bg-slate-50"}>
+                          <td className="p-2 whitespace-nowrap">{r.date || <span className="text-slate-400">—</span>}</td>
+                          <td className="p-2 max-w-[560px] truncate" title={r.description}>{r.description}</td>
+                          <td className="p-2">{r.category}</td>
+                          <td className="p-2 text-right tabular-nums font-medium">{fmtEuro(r.amount)}</td>
+                        </tr>
+                      ))}
+                      {sortedRaw.length === 0 && (
+                        <tr>
+                          <td colSpan={4} className="p-6 text-center text-slate-500">Aucune donnée brute détectée.</td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+        </Tabs>
+
+        {/* Outils développeur (tests) */}
+        <Dialog>
+          <DialogTrigger asChild>
+            <Button variant="ghost" className="text-slate-500 gap-2"><Bug className="h-4 w-4"/> Outils développeur (tests)</Button>
+          </DialogTrigger>
+          <DialogContent className="sm:max-w-lg">
+            <DialogHeader>
+              <DialogTitle>Tests intégrés</DialogTitle>
+            </DialogHeader>
+            <DevTests />
+          </DialogContent>
+        </Dialog>
+
+        <div className="text-xs text-slate-600 text-center pt-2">
+          <p>Le design reste sobre pour fiabilité. Je peux pousser l'esthétique (verre dépoli/3D) une fois le parsing validé à 100%.</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ————————————————————————————————————————————————————————————
+// Composant de tests
+// ————————————————————————————————————————————————————————————
+
+function DevTests() {
+  const [results, setResults] = useState<{ name: string; ok: boolean; info?: string }[] | null>(null);
+
+  function run() {
+    const R: { name: string; ok: boolean; info?: string }[] = [];
+    const e1 = parseEuroSmart("833,09 €") === 833.09; R.push({ name: "parseEuroSmart décimales FR", ok: e1 });
+    const e2 = parseEuroSmart("25 548 €") === 25548; R.push({ name: "parseEuroSmart milliers espace", ok: e2 });
+    const e3 = parseEuroSmart("1.234,56 €") === 1234.56; R.push({ name: "parseEuroSmart 1.234,56", ok: e3 });
+    const e4 = parseEuroSmart("25,548") === 25548; R.push({ name: "parseEuroSmart 25,548 (thousands)", ok: e4 });
+    const e5 = parseEuroSmart("25.548") === 25548; R.push({ name: "parseEuroSmart 25.548 (thousands dot)", ok: e5 });
+
+    const p1 = parsePercent("24,55%") === 0.2455; R.push({ name: "parsePercent FR", ok: p1 });
+
+    const t1 = toISODate("27/08/2024") === "2024-08-27"; R.push({ name: "toISODate DD/MM/YYYY", ok: t1 });
+    const t2 = toISODate("2024-10-01") === "2024-10-01"; R.push({ name: "toISODate YYYY-MM-DD", ok: t2 });
+
+    const csv = buildCSV([
+      { id: "1", date: "2024-08-27", description: "Google GSuite", amount: 31.46, category: "Abonnements", source: "x.csv" },
+      { id: "2", date: "2024-09-01", description: "Shopify App Store", amount: 1.0, category: "Shopify", source: "x.csv" },
+    ]);
+    const c1 = csv.split("\n").length === 3 && csv.startsWith("date,description,amount");
+    R.push({ name: "buildCSV", ok: c1 });
+
+    // New: ensure we don't double count parents when children exist
+    const mockExp: ExpensesByCat = {
+      months: ["05/2025"],
+      categories: [
+        "Fixed costs", "SaaS Subscriptions", "Dev/Infra", "Others",
+        "Variable costs", "API", "Marketing costs", "Shopify",
+        "Expenses",
+      ],
+      grid: {} as any,
+    };
+    const leaves = computeLeafCategories(mockExp).sort();
+    const expectedLeaves = ["API","Dev/Infra","Marketing costs","Others","SaaS Subscriptions","Shopify"].sort();
+    const noDoubleCount = JSON.stringify(leaves) === JSON.stringify(expectedLeaves);
+    R.push({ name: "computeLeafCategories (no double count)", ok: noDoubleCount, info: JSON.stringify(leaves) });
+
+    setResults(R);
+  }
+
+  return (
+    <div className="space-y-3">
+      <Button onClick={run}>Lancer les tests</Button>
+      {results ? (
+        <ul className="space-y-1 text-sm">
+          {results.map((t, i) => (
+            <li key={i} className={t.ok ? "text-green-600" : "text-red-600"}>
+              {t.ok ? "✔" : "✖"} {t.name}
+              {t.info ? <span className="text-slate-500"> — {t.info}</span> : null}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-slate-600 text-sm">Teste le parsing (euros FR/EN), dates, export CSV, et la déduplication des catégories.</p>
+      )}
+    </div>
+  );
+}
